@@ -1,0 +1,92 @@
+name: Sync Upstream Fork
+
+on:
+  # Run ~48 minutes before daily run.yml (35 2 * * * UTC / 10:35 CST)
+  schedule:
+    - cron: '47 1 * * *'
+  # Also check & sync if the main check-in workflow fails, then re-run it if updates were pulled
+  workflow_run:
+    workflows: ['Cloud check in action']
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      run_checkin:
+        description: '同步完成后立即触发一次签到 (run.yml)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'failure'
+    steps:
+      - name: Check and sync upstream updates
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          REPO="${GITHUB_REPOSITORY}"
+          BRANCH="main"
+
+          PARENT_FULL=$(gh api "repos/${REPO}" --jq '.parent.full_name // empty')
+          PARENT_BRANCH=$(gh api "repos/${REPO}" --jq '.parent.default_branch // "main"')
+
+          if [ -z "${PARENT_FULL}" ]; then
+            echo "This repository is not a fork; nothing to sync."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PARENT_OWNER="${PARENT_FULL%%/*}"
+          echo "Comparing ${REPO}:${BRANCH} with upstream ${PARENT_FULL}:${PARENT_BRANCH}..."
+
+          gh api "repos/${REPO}/compare/${BRANCH}...${PARENT_OWNER}:${PARENT_BRANCH}" > /tmp/compare.json
+          AHEAD_BY=$(jq -r '.ahead_by' /tmp/compare.json)
+          FILES_COUNT=$(jq -r '.files | length' /tmp/compare.json)
+          WORKFLOW_CHANGES=$(jq -r '[.files[].filename | select(startswith(".github/workflows/"))] | length' /tmp/compare.json)
+
+          echo "Upstream ahead_by=${AHEAD_BY}, changed_files=${FILES_COUNT}, workflow_files_changed=${WORKFLOW_CHANGES}"
+
+          if [ "${AHEAD_BY}" -eq 0 ] || [ "${FILES_COUNT}" -eq 0 ]; then
+            echo "No substantive file updates from upstream (only empty commits or already up to date)."
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Substantive upstream changes detected. Merging upstream..."
+          set +e
+          MERGE_OUT=$(gh api -X POST "repos/${REPO}/merge-upstream" -f branch="${BRANCH}" 2>&1)
+          MERGE_CODE=$?
+          set -e
+          echo "${MERGE_OUT}"
+
+          if [ "${MERGE_CODE}" -ne 0 ]; then
+            if [ "${WORKFLOW_CHANGES}" -gt 0 ] && [ "${HAS_CUSTOM_TOKEN}" != "true" ]; then
+              echo "::error::Upstream modified .github/workflows/*, which default GITHUB_TOKEN cannot update. Please click 'Sync fork' once or add a PAT secret named UPSTREAM_SYNC_TOKEN with repo + workflow permissions."
+            fi
+            exit "${MERGE_CODE}"
+          fi
+
+          echo "Successfully synced upstream into ${BRANCH}."
+          echo "synced=true" >> "$GITHUB_OUTPUT"
+
+      - name: Re-run Cloud check in action
+        if: >-
+          (github.event_name == 'workflow_run' && steps.sync.outputs.synced == 'true') ||
+          (github.event_name == 'workflow_dispatch' && inputs.run_checkin == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Triggering run.yml on main..."
+          gh workflow run run.yml --ref main
